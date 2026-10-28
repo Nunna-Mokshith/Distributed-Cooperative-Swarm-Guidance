@@ -1,0 +1,351 @@
+=== SLIDE 1 ===
+  ENGINEERING • MACHINE LEARNING
+  SWARM ROBOTICS
+  Graph attention • Action selection • Reward-driven learning
+  From individual observations to a shared decision.
+  M0
+  M1
+  M2
+  M3
+  M4
+  M5
+  CONCEPT OVERVIEW
+  How a missile team learns to coordinate
+=== SLIDE 2 ===
+  01 / THE PROBLEM
+  Independent missile choices can create target overlap
+  The model is designed to consider both individual suitability and the overall outcome.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  02
+  Which missile should be assigned to which target?
+  A missile-to-target assignment problem: choose assignments that cover useful work without wasting effort.
+  01
+  Individual
+  Each missile estimates the suitability or cost of each target.
+  02
+  Team context
+  Missiles use other-missile information to anticipate overlapping choices.
+  03
+  Shared objective
+  The system rewards target coverage, priorities and efficiency.
+=== SLIDE 3 ===
+  02 / INPUTS
+  Describe each missile’s relative geometry
+  The feature vector summarizes missile position and distance to each target.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  03
+  ONE MISSILE  /  FEATURE VECTOR
+  hᵢ = [ x, y, dA, dB, dC ]
+  x, y
+  Position
+  Where the missile is located
+  dA
+  Distance to Target A
+  Geometric distance to the target
+  dB
+  Distance to Target B
+  Geometric distance to the target
+  dC
+  Distance to Target C
+  Geometric distance to the target
+  Normalize values to a common range (for example, 0–1) before passing them to the network.
+=== SLIDE 4 ===
+  03 / COMMUNICATION GRAPH
+  Represent missile-to-missile communication as a graph
+  A graph makes the available other-missile relationships explicit.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  04
+  M0
+  M1
+  M2
+  M3
+  M4
+  GRAPH ELEMENTS
+  Node
+  One missile and its current features.
+  Edge
+  A direct communication relationship between missiles.
+  Adjacency
+  A matrix records which node pairs are connected (1) or not (0).
+  Illustration only: the actual graph depends on the communication-range rule.
+=== SLIDE 5 ===
+  03A / COMMUNICATION GRAPH
+  From connections to an adjacency matrix
+  The graph can be encoded as a table of pairwise relationships.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  05
+  EXAMPLE: FOUR CONNECTED MISSILES
+  M0
+  M1
+  M2
+  M3
+  M0
+  1
+  1
+  1
+  1
+  M1
+  1
+  1
+  1
+  1
+  M2
+  1
+  1
+  1
+  1
+  M3
+  1
+  1
+  1
+  1
+  How to read it
+  A value of 1 means the pair is connected; 0 means no direct edge.
+  Why encode the graph?
+  The model needs a consistent way to determine which other-missile messages can contribute to each missile’s representation.
+  This matrix is illustrative; real connectivity depends on the system’s communication rule.
+=== SLIDE 6 ===
+  04 / GRAPH ATTENTION
+  Not every missile signal is equally informative
+  Attention assigns learned weights to other-missile information before combining it.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  06
+  FOR ONE MISSILE
+  Self
+  0.40
+  Missile B
+  0.30
+  Missile C
+  0.20
+  Missile D
+  0.10
+  THE OPERATION
+  Compare → score → normalize
+  The network learns how strongly one missile should attend to each connected missile.
+  The weighted messages are combined with the missile’s own features to retain its identity.
+  Bar values are illustrative, not measured outputs from a trained model.
+=== SLIDE 7 ===
+  04A / GRAPH ATTENTION
+  What a missile’s attention weight represents
+  Each weight represents how strongly missile i uses information from missile j.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  07
+  αᵢⱼ  =  normalized importance of missile j for missile i
+  01
+  Compare
+  Combine the feature representations of two missiles.
+  02
+  Score
+  A learned function produces a raw attention score.
+  03
+  Normalize
+  Softmax converts scores into weights that sum to 1.
+  A high weight means “use more of this other missile’s signal”—not necessarily “this other missile is always more important.”
+=== SLIDE 8 ===
+  04B / GRAPH ATTENTION
+  Message passing builds a missile-team representation
+  The attention weights are used to combine information from connected missiles.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  08
+  hᵢ(aggregated)  =  Σⱼ αᵢⱼ · W hⱼ
+  Other missile A
+  αᵢA
+  Other missile B
+  αᵢB
+  Other missile C
+  αᵢC
+  Weighted combination
+  Team-aware features
+  The representation retains the missile’s own identity while adding context about the rest of the team.
+=== SLIDE 9 ===
+  05 / ACTOR NETWORK
+  Turn the enriched representation into target scores
+  The actor outputs target scores; Softmax converts them into probabilities.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  09
+  Input
+  Hidden layer
+  Hidden layer
+  Target outputs
+  EXAMPLE OUTPUT
+  Target A
+  0.62
+  Target B
+  0.25
+  Target C
+  0.13
+  Softmax turns raw scores (logits) into probabilities. Training may sample an action; deployment may choose the highest-probability target.
+=== SLIDE 10 ===
+  05A / ACTOR NETWORK
+  Target scores become probabilities after Softmax
+  The actor first produces logits, then converts them into a distribution over targets.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  10
+  RAW LOGITS
+  Target A
+  2.4
+  Target B
+  1.1
+  Target C
+  0.2
+  AFTER SOFTMAX
+  Target A
+  0.72
+  Target B
+  0.20
+  Target C
+  0.08
+  Logits can be any real values; probabilities lie between 0 and 1 and sum to 1.
+=== SLIDE 11 ===
+  06A / ASSIGNMENT OUTCOME
+  A policy produces one choice per missile
+  The reward evaluates the complete assignment, not just each choice in isolation.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  11
+  M0
+  Target A
+  M1
+  Target B
+  M2
+  Target C
+  M3
+  Target A
+  ASSIGNMENT COUNTS
+  Target A
+  2 missile(s)
+  Target B
+  1 missile(s)
+  Target C
+  1 missile(s)
+  This is a simple illustration of target coverage and duplication—not a claim that this assignment is globally optimal.
+=== SLIDE 12 ===
+  06 / REWARD DESIGN
+  The reward tells the model what “better” means
+  It evaluates the team outcome rather than supplying a labelled correct answer.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  12
+  ENCOURAGE
+  DISCOURAGE
+  Coverage
+  Reach more distinct targets
+  Priority
+  Complete higher-value targets
+  Efficiency
+  Reduce total effort
+  Duplication
+  Several missiles choosing the same target
+  Waste
+  Unnecessary travel or cost
+  Important: the model learns the objective we encode, so reward weights strongly affect behavior.
+=== SLIDE 13 ===
+  07 / POLICY-GRADIENT LEARNING
+  A repeated feedback loop updates the policy
+  REINFORCE with a baseline compares each outcome with a running average.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  13
+  1
+  Sample
+  Choose actions from current probabilities
+  2
+  Reward
+  Score the resulting team assignment
+  3
+  Advantage
+  Compare reward with baseline
+  4
+  Update
+  Adjust weights using gradients
+  Repeat across many training episodes
+  Positive advantage strengthens the sampled choices; negative advantage weakens them.
+=== SLIDE 14 ===
+  07A / POLICY GRADIENT
+  Advantage compares assignment reward with the baseline
+  The baseline helps the learner judge whether an outcome was better or worse than usual.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  14
+  Advantage = observed reward − baseline
+  Baseline
+  Below baseline
+  Above baseline
+  Negative advantage: reduce the likelihood of the sampled choices.
+  Positive advantage: reinforce the likelihood of the sampled choices.
+  The baseline is a learning aid; it is not a target assignment or ground-truth label.
+=== SLIDE 15 ===
+  08A / EVALUATION
+  Training progress is not the same as simulation validation
+  A reward signal can guide learning, but the resulting policy still needs to be tested.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  15
+  DURING TRAINING
+  The policy learns from reward feedback.
+  Actions are sampled, outcomes are scored, and network weights are updated.
+  DURING EVALUATION
+  The policy is tested on scenarios it did not train on.
+  Measure target coverage, duplication, total cost, stability, and performance under changed conditions.
+  Do not infer generalization from a small number of training episodes alone.
+=== SLIDE 16 ===
+  08 / SYSTEM BOUNDARY
+  The model decides; the execution layer acts
+  Keeping these responsibilities separate makes the architecture easier to reason about.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  16
+  LEARNING / DECISION LAYER
+  Observations + team graph
+  ↓  Graph attention + actor
+  Output: selected target ID
+  handoff
+  EXECUTION / ENVIRONMENT
+  Target-specific controller
+  Uses the selected target to carry out the action and report updated state.
+  New observations → next decision
+  The ML output is an assignment. It does not, by itself, execute the physical action.
+=== SLIDE 17 ===
+  09 / INTERPRETATION
+  Assumptions in the missile-assignment simulation
+  These assumptions matter when interpreting a demonstration or reported result.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
+  17
+  01
+  Shared information
+  The graph reflects which missiles can exchange messages.
+  02
+  Defined reward
+  The reward weights determine the trade-off between target coverage and cost.
+  03
+  Changing team
+  If missiles disappear, features and graph connections must be updated.
+  04
+  Measured performance
+  Runtime and accuracy claims need reproducible tests.
+  Keep illustrative numbers, experimental results, and assumptions clearly separated.
+=== SLIDE 18 ===
+  02A / RELATIVE GEOMETRY
+  What the model observes about each missile
+  A conceptual simulation can represent the situation using relative position and target geometry.
+  MISSILE-TEAM LEARNING  /  CONCEPTUAL SIMULATION
+  18
+  Missile M0
+  Target T0
+  Target T1
+  Target T2
+  RELATIVE FEATURES
+  Distance to each target
+  How far the missile is from each target in the simulated scene.
+  Relative bearing / angle
+  The direction from the missile’s reference heading toward a target, represented as a simulation input.
+  Schematic only—not to scale. Distance and bearing are shown as conceptual simulation features, not operational guidance instructions.
+=== SLIDE 19 ===
+  CONCLUSION
+  Coordination emerges fromcontext, feedback and updates.
+  Graph
+  who can exchange information
+  Attention
+  which other-missile signals matter
+  Actor
+  which target is most promising
+  Reward
+  what outcomes are valued
+  Gradient update
+  how the policy improves
+  Thank you.
+  MACHINE LEARNING  /  CONCEPTUAL MODEL
