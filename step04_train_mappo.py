@@ -10,9 +10,9 @@ Core Concept:
 - Trains the Graph Attention Network (GAT) to dynamically allocate targets across the swarm
 """
 
-from dataclasses import dataclass
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict
 import math
+import os
 import random
 import logging
 import torch
@@ -81,15 +81,17 @@ class SwarmEngagementEnvironment:
         missiles: List[MissileState],
         targets: List[TargetState],
         assignments: List[int],
+        run_physics: bool = True,
     ) -> Tuple[float, Dict[str, float]]:
         """
         Computes the tactical reward for a given assignment across the swarm.
 
         Reward Components:
-        - Target Coverage: Reward each unique target assigned (+30 per unique target)
+        - Target Coverage: Reward each unique target assigned (+60 normalized by target count)
         - Priority Weighting: Bonus for assigning missiles to high-priority targets
-        - Overkill Penalty: Severe penalty if any target receives 3+ missiles while another target has 0
-        - Physical Intercept Simulation: Reward confirmed intercepts from flight physics
+        - Overkill Penalty: Severe penalty for leaving targets uncovered
+        - Distance Efficiency: Slight preference for shorter cumulative slant ranges
+        - Physical Intercept Simulation (optional for fast training): Reward confirmed intercepts
         """
         # Count allocations per target
         target_counts = {t.target_id: 0 for t in targets}
@@ -115,24 +117,36 @@ class SwarmEngagementEnvironment:
         uncovered = sum(1 for count in target_counts.values() if count == 0)
         r_overkill = -uncovered * 40.0
 
-        # 4. Fast physics check
-        sim = simulate_cooperative_swarm_salvo(
-            initial_swarm=missiles,
-            targets=targets,
-            target_assignments=assignments,
-            comm_range_m=12000.0,
-            safe_separation_m=200.0,
-            lethal_radius_m=10.0,
+        # 4. Geometric distance efficiency (breaks symmetry in favor of non-crossing assignments)
+        dist_sum = sum(
+            math.hypot(targets[a].x - missiles[i].x, targets[a].y - missiles[i].y)
+            for i, a in enumerate(assignments)
         )
-        r_intercept = 50.0 if sim["all_intercepted"] else -20.0
-        r_connectivity = min(sim["mean_fiedler_connectivity"], 3.0) * 5.0
+        r_distance = -0.02 * (dist_sum - 10000.0 * len(missiles))
 
-        total_reward = r_coverage + r_priority + r_overkill + r_intercept + r_connectivity
+        # 5. Physics check
+        if run_physics:
+            sim = simulate_cooperative_swarm_salvo(
+                initial_swarm=missiles,
+                targets=targets,
+                target_assignments=assignments,
+                comm_range_m=12000.0,
+                safe_separation_m=200.0,
+                lethal_radius_m=10.0,
+            )
+            r_intercept = 50.0 if sim["all_intercepted"] else -20.0
+            r_connectivity = min(sim["mean_fiedler_connectivity"], 3.0) * 5.0
+        else:
+            r_intercept = 0.0
+            r_connectivity = 0.0
+
+        total_reward = r_coverage + r_priority + r_overkill + r_distance + r_intercept + r_connectivity
 
         breakdown = {
             "coverage": r_coverage,
             "priority": r_priority,
             "overkill_penalty": r_overkill,
+            "distance": r_distance,
             "intercept": r_intercept,
             "total": total_reward,
         }
@@ -140,15 +154,20 @@ class SwarmEngagementEnvironment:
 
 
 def train_swarm_policy(
-    num_epochs: int = 50,
+    num_epochs: int = 200,
     episodes_per_epoch: int = 16,
-    lr: float = 3e-4,
+    lr: float = 5e-3,
     clip_epsilon: float = 0.2,
-    entropy_coeff: float = 0.02,
+    entropy_coeff: float = 0.01,
+    ppo_epochs: int = 2,
+    seed: int = 42,
 ) -> SwarmTargetAllocationPolicy:
     """
-    Trains the SwarmTargetAllocationPolicy using Policy Gradients (REINFORCE / PPO).
+    Trains the SwarmTargetAllocationPolicy using Multi-Agent PPO (clipped surrogate + entropy).
     """
+    random.seed(seed)
+    torch.manual_seed(seed)
+
     env = SwarmEngagementEnvironment(num_missiles=4, num_targets=3)
     policy = SwarmTargetAllocationPolicy(
         agent_feature_dim=4,
@@ -158,92 +177,150 @@ def train_swarm_policy(
     )
     optimizer = optim.Adam(policy.parameters(), lr=lr)
 
-    logger.info("Beginning Multi-Agent Policy Gradient Training...")
-
+    logger.info("Beginning Multi-Agent PPO Training...")
     for epoch in range(1, num_epochs + 1):
-        batch_log_probs = []
+        batch_agent_t = []
+        batch_target_t = []
+        batch_adj_t = []
+        batch_actions = []
+        batch_old_log_probs = []
         batch_rewards = []
         batch_values = []
         epoch_rewards = []
         overkill_penalties = []
 
-        for ep in range(episodes_per_epoch):
+        # Collect rollout batch under current policy (no grad for behavior log_probs)
+        for _ in range(episodes_per_epoch):
             missiles, targets = env.reset()
-            adj, _, _ = compute_swarm_graph_laplacian(missiles, comm_range_m=12000.0)
+            # Include attrition scenarios (drop 1 missile) ~30% of episodes for N=3 robustness
+            if random.random() < 0.30 and len(missiles) > 3:
+                drop_idx = random.randrange(len(missiles))
+                missiles = [m for k, m in enumerate(missiles) if k != drop_idx]
 
-            # Feature extraction
+            adj, _, _ = compute_swarm_graph_laplacian(missiles, comm_range_m=12000.0)
             agent_t, target_t = policy.extract_features(missiles, targets)
             adj_t = torch.from_numpy(adj).float()
 
-            # Forward pass
-            logits, value = policy(agent_t, target_t, adj_t)
-            probs = F.softmax(logits, dim=-1)
-            dist = torch.distributions.Categorical(probs)
+            with torch.no_grad():
+                logits, value = policy(agent_t, target_t, adj_t)
+                dist = torch.distributions.Categorical(logits=logits)
+                actions = dist.sample()
+                old_log_prob = dist.log_prob(actions).sum()
 
-            # Sample action for all 4 missiles
-            actions = dist.sample()
-            action_log_prob = dist.log_prob(actions).sum()  # Joint swarm action log-prob
-
-            # Step environment
             assignments = actions.tolist()
-            reward, breakdown = env.evaluate_allocation(missiles, targets, assignments)
+            reward, breakdown = env.evaluate_allocation(
+                missiles, targets, assignments, run_physics=False
+            )
 
-            batch_log_probs.append(action_log_prob)
+            batch_agent_t.append(agent_t)
+            batch_target_t.append(target_t)
+            batch_adj_t.append(adj_t)
+            batch_actions.append(actions)
+            batch_old_log_probs.append(old_log_prob)
             batch_rewards.append(reward)
-            batch_values.append(value)
+            batch_values.append(value.squeeze(-1))
             epoch_rewards.append(reward)
             overkill_penalties.append(breakdown["overkill_penalty"])
 
-        # Compute Advantage
-        rewards_t = torch.tensor(batch_rewards, dtype=torch.float32)
-        values_t = torch.cat(batch_values).squeeze(-1)
-        # Normalize returns for stable gradients
-        baseline = values_t.detach()
-        advantages = rewards_t - baseline
+        # Scale rewards for balanced actor/critic gradients and compute normalized advantages
+        rewards_t = torch.tensor(batch_rewards, dtype=torch.float32) / 100.0
+        old_values_t = torch.stack(batch_values).squeeze(-1)
+        old_log_probs_t = torch.stack(batch_old_log_probs)
+        advantages = rewards_t - old_values_t
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
-        # Policy & Value Loss
-        log_probs_t = torch.stack(batch_log_probs)
-        policy_loss = -(log_probs_t * advantages).mean()
-        value_loss = F.mse_loss(values_t, rewards_t)
-        total_loss = policy_loss + 0.5 * value_loss
+        # Anneal entropy coefficient linearly to preserve exploration early and sharpen late
+        cur_entropy_coeff = max(0.001, entropy_coeff * (1.0 - epoch / num_epochs))
 
-        optimizer.zero_grad()
-        total_loss.backward()
-        nn.utils.clip_grad_norm_(policy.parameters(), max_norm=1.0)
-        optimizer.step()
+        # PPO clipped surrogate updates
+        last_loss = 0.0
+        last_entropy = 0.0
+        for _ in range(ppo_epochs):
+            new_log_probs = []
+            new_values = []
+            entropies = []
+            for agent_t, target_t, adj_t, actions in zip(
+                batch_agent_t, batch_target_t, batch_adj_t, batch_actions
+            ):
+                logits, value = policy(agent_t, target_t, adj_t)
+                dist = torch.distributions.Categorical(logits=logits)
+                new_log_probs.append(dist.log_prob(actions).sum())
+                new_values.append(value.squeeze(-1))
+                entropies.append(dist.entropy().mean())
 
-        if epoch % 10 == 0 or epoch == 1:
+            new_log_probs_t = torch.stack(new_log_probs)
+            new_values_t = torch.stack(new_values).squeeze(-1)
+            entropy_t = torch.stack(entropies).mean()
+
+            ratios = torch.exp(new_log_probs_t - old_log_probs_t)
+            surr1 = ratios * advantages
+            surr2 = torch.clamp(ratios, 1.0 - clip_epsilon, 1.0 + clip_epsilon) * advantages
+            policy_loss = -torch.min(surr1, surr2).mean()
+            value_loss = F.smooth_l1_loss(new_values_t, rewards_t)
+            total_loss = policy_loss + 0.25 * value_loss - cur_entropy_coeff * entropy_t
+
+            optimizer.zero_grad()
+            total_loss.backward()
+            nn.utils.clip_grad_norm_(policy.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            last_loss = total_loss.item()
+            last_entropy = entropy_t.item()
+
+        if epoch % 25 == 0 or epoch == 1:
             mean_r = sum(epoch_rewards) / len(epoch_rewards)
             mean_overkill = sum(overkill_penalties) / len(overkill_penalties)
             logger.info(
-                f"Epoch {epoch:02d}/{num_epochs:02d} | "
+                f"Epoch {epoch:03d}/{num_epochs:03d} | "
                 f"Mean Reward: {mean_r:6.1f} | "
                 f"Overkill Penalty: {mean_overkill:5.1f} | "
-                f"Loss: {total_loss.item():.4f}"
+                f"Entropy: {last_entropy:.3f} | "
+                f"Loss: {last_loss:.4f}"
             )
 
-    logger.info("Training complete! Saving trained policy weights...")
-    torch.save(policy.state_dict(), "01_applied_ml/distributed_swarm_guidance/trained_swarm_policy.pt")
+    weights_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trained_swarm_policy.pt")
+    os.makedirs(os.path.dirname(weights_path), exist_ok=True)
+    logger.info(f"Training complete! Saving trained policy weights to: {weights_path}")
+    torch.save(policy.state_dict(), weights_path)
     return policy
 
 
 if __name__ == "__main__":
-    # Train the policy over 40 epochs
-    trained_policy = train_swarm_policy(num_epochs=40, episodes_per_epoch=12, lr=5e-4)
+    trained_policy = train_swarm_policy(num_epochs=200, episodes_per_epoch=16, lr=5e-3)
 
-    # Test the trained policy on a fresh scenario
+    # Evaluate on the canonical default 4-missile / 3-target scenario + attrition cases
     env = SwarmEngagementEnvironment(num_missiles=4, num_targets=3)
-    test_missiles, test_targets = env.reset()
-    adj, _, _ = compute_swarm_graph_laplacian(test_missiles, comm_range_m=12000.0)
+    default_swarm = [
+        MissileState(x=0.0, y=0.0, heading=0.0, velocity=500.0, max_lateral_accel=25.0 * G_ACCEL),
+        MissileState(x=-150.0, y=300.0, heading=0.0, velocity=500.0, max_lateral_accel=25.0 * G_ACCEL),
+        MissileState(x=-150.0, y=-300.0, heading=0.0, velocity=500.0, max_lateral_accel=25.0 * G_ACCEL),
+        MissileState(x=-300.0, y=0.0, heading=0.0, velocity=500.0, max_lateral_accel=25.0 * G_ACCEL),
+    ]
+    default_targets = [
+        TargetState(target_id=0, x=10000.0, y=1000.0, vx=0.0, vy=30.0, priority=10.0),
+        TargetState(target_id=1, x=10000.0, y=4000.0, vx=0.0, vy=-20.0, priority=6.0),
+        TargetState(target_id=2, x=10000.0, y=-3000.0, vx=0.0, vy=15.0, priority=4.0),
+    ]
 
-    trained_assignments = trained_policy.select_targets(test_missiles, test_targets, adj, greedy=True)
-    reward, breakdown = env.evaluate_allocation(test_missiles, test_targets, trained_assignments)
+    adj, _, _ = compute_swarm_graph_laplacian(default_swarm, comm_range_m=12000.0)
+    trained_assignments = trained_policy.select_targets(default_swarm, default_targets, adj, greedy=True)
+    reward, breakdown = env.evaluate_allocation(default_swarm, default_targets, trained_assignments)
+
+    # Attrition evaluations (M0 lost, M1 lost)
+    m0_lost_swarm = default_swarm[1:]
+    adj_m0, _, _ = compute_swarm_graph_laplacian(m0_lost_swarm, comm_range_m=12000.0)
+    m0_lost_assign = trained_policy.select_targets(m0_lost_swarm, default_targets, adj_m0, greedy=True)
+
+    m1_lost_swarm = [m for idx, m in enumerate(default_swarm) if idx != 1]
+    adj_m1, _, _ = compute_swarm_graph_laplacian(m1_lost_swarm, comm_range_m=12000.0)
+    m1_lost_assign = trained_policy.select_targets(m1_lost_swarm, default_targets, adj_m1, greedy=True)
 
     print("\n================ TRAINED POLICY TEST EVALUATION ================")
-    print(f"Trained Allocation Decisions: {trained_assignments}")
+    print(f"Default 4-Missile Allocation: {trained_assignments} (unique targets: {sorted(set(trained_assignments))})")
     print(f"Target Coverage Score:        {breakdown['coverage']:.1f}")
     print(f"Priority Score:               {breakdown['priority']:.1f}")
-    print(f"Overkill Penalty:             {breakdown['overkill_penalty']:.1f} (0.0 means perfect distribution)")
+    print(f"Overkill Penalty:             {breakdown['overkill_penalty']:.1f} (0.0 means full coverage)")
     print(f"Total Tactical Reward:        {reward:.1f}")
+    print(f"Attrition (M0 lost -> M1,M2,M3): {m0_lost_assign} (unique: {sorted(set(m0_lost_assign))})")
+    print(f"Attrition (M1 lost -> M0,M2,M3): {m1_lost_assign} (unique: {sorted(set(m1_lost_assign))})")
     print("=================================================================\n")

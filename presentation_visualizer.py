@@ -8,8 +8,8 @@ Generates:
 Run: python presentation_visualizer.py
 """
 
-import os, math, sys
-import numpy as np
+import os, sys, time
+import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -17,7 +17,9 @@ import matplotlib.patches as mpatches
 from matplotlib.gridspec import GridSpec
 
 # ── resolve imports ──────────────────────────────────────────────────────────
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 from step01_kinematics_and_guidance import (
     MissileState, TargetState, G_ACCEL,
     step_kinematics, calculate_los_geometry, proportional_navigation_law,
@@ -25,6 +27,21 @@ from step01_kinematics_and_guidance import (
 from step02_swarm_graph_and_flocking import (
     compute_swarm_graph_laplacian, compute_flocking_acceleration,
 )
+from step03_gnn_target_allocation import SwarmTargetAllocationPolicy
+
+
+def load_trained_policy():
+    weights_path = os.path.join(BASE_DIR, "trained_swarm_policy.pt")
+    if not os.path.exists(weights_path):
+        raise FileNotFoundError(
+            f"Trained policy weights not found at {weights_path}. Run step04_train_mappo.py first."
+        )
+    policy = SwarmTargetAllocationPolicy(
+        agent_feature_dim=4, target_feature_dim=5, max_targets=3, hidden_dim=64
+    )
+    policy.load_state_dict(torch.load(weights_path, weights_only=True))
+    policy.eval()
+    return policy
 
 # ── palette ──────────────────────────────────────────────────────────────────
 BG       = "#070d19"
@@ -39,7 +56,7 @@ GOLD     = "#fbbf24"
 MUTED    = "#64748b"
 TEXT     = "#f1f5f9"
 
-TARGET_NAMES = ["T0: SAM Radar (P=10)", "T1: Cmd Bunker (P=6)", "T2: Fuel Depot (P=6)"]
+TARGET_NAMES = ["T0: SAM Radar (P=10)", "T1: Cmd Bunker (P=6)", "T2: Fuel Depot (P=4)"]
 
 def make_missiles():
     return [
@@ -72,8 +89,6 @@ def simulate(assignments, active_mask=None, dt=0.05, max_t=22.0,
 
     t = 0.0
     while t < max_t and any(active):
-        targets = [TargetState(t_.target_id, t_.x+t_.vx*dt, t_.y+t_.vy*dt,
-                               t_.vx, t_.vy, t_.priority) for t_ in targets]
         for j,t_ in enumerate(targets):
             hist_t[j].append((t_.x, t_.y))
 
@@ -89,11 +104,12 @@ def simulate(assignments, active_mask=None, dt=0.05, max_t=22.0,
         hist_fiedler.append(fiedler)
         hist_sep.append(min_d)
 
+        snapshot_active = list(active)
         new_m = []
         for i,m in enumerate(missiles):
-            if len(hist_m[i]) == 0 or active[i]:
+            if len(hist_m[i]) == 0 or snapshot_active[i]:
                 hist_m[i].append((m.x, m.y))
-            if not active[i]:
+            if not snapshot_active[i]:
                 hist_g[i].append(0.0)
                 hist_dist[i].append(None)
                 new_m.append(m); continue
@@ -110,12 +126,14 @@ def simulate(assignments, active_mask=None, dt=0.05, max_t=22.0,
 
             prev_r[i] = r
             a_pn  = proportional_navigation_law(4.0, vc, los, m.max_lateral_accel)
-            a_flo = compute_flocking_acceleration(i, missiles)
+            a_flo = compute_flocking_acceleration(i, missiles, active_mask=snapshot_active)
             wf    = min(1.0, max(0.0, (r-2000)/4000))
             a_tot = max(-m.max_lateral_accel, min(m.max_lateral_accel, a_pn+wf*a_flo))
             hist_g[i].append(abs(a_tot)/G_ACCEL)
             new_m.append(step_kinematics(m, a_tot, dt))
 
+        targets = [TargetState(t_.target_id, t_.x+t_.vx*dt, t_.y+t_.vy*dt,
+                               t_.vx, t_.vy, t_.priority) for t_ in targets]
         missiles = new_m
         t += dt
 
@@ -269,16 +287,22 @@ def make_fig1():
                     fig.add_subplot(gs[1,2])], data)
     add_hud_panel(fig.add_subplot(gs[1,3]), data, assign, "System Status")
 
-    os.makedirs("figures", exist_ok=True)
-    fig.savefig("figures/viz1_greedy_collapse.png", dpi=140, bbox_inches="tight")
+    fig_dir = os.path.join(BASE_DIR, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    fig.savefig(os.path.join(fig_dir, "viz1_greedy_collapse.png"), dpi=140, bbox_inches="tight")
     plt.close(fig)
     print("   Saved figures/viz1_greedy_collapse.png")
 
 # ── FIGURE 2: COOPERATIVE ML ─────────────────────────────────────────────────
 def make_fig2():
     print("[2/3] Simulating cooperative ML bifurcation...")
-    assign = [0,1,2,0]
-    data   = simulate(assign)
+    policy = load_trained_policy()
+    missiles = make_missiles()
+    targets = make_targets()
+    adj, _, _ = compute_swarm_graph_laplacian(missiles)
+    assign = policy.select_targets(missiles, targets, adj, greedy=True)
+    data = simulate(assign)
+    cov = len(set(assign))
 
     fig = plt.figure(figsize=(18, 9), dpi=140)
     fig.patch.set_facecolor(BG)
@@ -288,48 +312,74 @@ def make_fig2():
     gs = GridSpec(2, 4, figure=fig, hspace=0.45, wspace=0.35,
                   left=0.04, right=0.97, top=0.93, bottom=0.06)
 
+    badge = f"{cov}/3 TARGETS COVERED — {assign}"
     draw_map(fig.add_subplot(gs[:, :2]), data, assign, None,
              "ML-Assigned Cooperative Bifurcation",
-             "100% TARGET COVERAGE — Zero Overkill!", GREEN)
+             badge, GREEN if cov == 3 else GOLD)
     draw_telemetry([fig.add_subplot(gs[0,2]), fig.add_subplot(gs[0,3]),
                     fig.add_subplot(gs[1,2])], data)
     add_hud_panel(fig.add_subplot(gs[1,3]), data, assign, "System Status")
 
-    fig.savefig("figures/viz2_cooperative_ml.png", dpi=140, bbox_inches="tight")
+    fig_dir = os.path.join(BASE_DIR, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    fig.savefig(os.path.join(fig_dir, "viz2_cooperative_ml.png"), dpi=140, bbox_inches="tight")
     plt.close(fig)
-    print("   Saved figures/viz2_cooperative_ml.png")
+    print(f"   Saved figures/viz2_cooperative_ml.png (assign={assign})")
 
 # ── FIGURE 3: ATTRITION RECOVERY ─────────────────────────────────────────────
 def make_fig3():
     print("[3/3] Simulating mid-flight attrition recovery...")
-    assign_pre  = [0,1,2,0]
-    data_pre    = simulate(assign_pre)
+    policy = load_trained_policy()
+    missiles = make_missiles()
+    targets = make_targets()
+
+    adj_pre, _, _ = compute_swarm_graph_laplacian(missiles)
+    assign_pre = policy.select_targets(missiles, targets, adj_pre, greedy=True)
+    data_pre = simulate(assign_pre)
 
     active_mask = [True, False, True, True]
-    assign_post = [0, 1, 1, 2]
-    data_post   = simulate(assign_post, active_mask=active_mask)
+    survivor_indices = [i for i, a in enumerate(active_mask) if a]
+    survivors = [missiles[i] for i in survivor_indices]
+    adj_post, _, _ = compute_swarm_graph_laplacian(survivors)
+
+    t0 = time.perf_counter()
+    survivor_assign = policy.select_targets(survivors, targets, adj_post, greedy=True)
+    realloc_ms = (time.perf_counter() - t0) * 1000.0
+
+    assign_post = list(assign_pre)
+    for k, m_idx in enumerate(survivor_indices):
+        assign_post[m_idx] = survivor_assign[k]
+
+    data_post = simulate(assign_post, active_mask=active_mask)
+
+    pre_str = ", ".join(f"M{i}->T{assign_pre[i]}" for i in range(4))
+    post_str = ", ".join(f"M{m_idx}->T{assign_post[m_idx]}" for m_idx in survivor_indices)
+    post_cov = len(set(survivor_assign))
 
     fig = plt.figure(figsize=(18, 9), dpi=140)
     fig.patch.set_facecolor(BG)
-    fig.suptitle("VIZ 3 — ATTRITION RECOVERY: M1 Destroyed → GAT Re-Allocates in 0.58ms",
+    fig.suptitle(f"VIZ 3 — ATTRITION RECOVERY: M1 Destroyed → GAT Re-Allocates in {realloc_ms:.2f}ms",
                  color=GOLD, fontsize=12, fontweight="bold", y=0.98)
 
     gs = GridSpec(2, 4, figure=fig, hspace=0.45, wspace=0.35,
                   left=0.04, right=0.97, top=0.93, bottom=0.06)
 
     draw_map(fig.add_subplot(gs[0, :2]), data_pre, assign_pre, [True]*4,
-             "BEFORE: N=4 Original Plan", "N=4  [M0->T0, M1->T1, M2->T2, M3->T0]", CYAN)
+             "BEFORE: N=4 Original Plan", f"N=4  [{pre_str}]", CYAN)
     draw_map(fig.add_subplot(gs[1, :2]), data_post, assign_post, active_mask,
              "AFTER: M1 Down — GAT Re-Allocates",
-             "N=3  [M0->T0, M2->T1, M3->T2] — Still 100%!", GOLD)
+             f"N=3  [{post_str}] — {post_cov}/3 Covered", GOLD)
     draw_telemetry([fig.add_subplot(gs[0,2]), fig.add_subplot(gs[0,3]),
                     fig.add_subplot(gs[1,2])], data_post)
     add_hud_panel(fig.add_subplot(gs[1,3]), data_post, assign_post,
                   "Post-Attrition Status", active_mask)
 
-    fig.savefig("figures/viz3_attrition_recovery.png", dpi=140, bbox_inches="tight")
+    fig_dir = os.path.join(BASE_DIR, "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    fig.savefig(os.path.join(fig_dir, "viz3_attrition_recovery.png"), dpi=140, bbox_inches="tight")
     plt.close(fig)
-    print("   Saved figures/viz3_attrition_recovery.png")
+    print(f"   Saved figures/viz3_attrition_recovery.png (pre={assign_pre}, post_survivors={survivor_assign}, latency={realloc_ms:.2f}ms)")
+    return {"assign_pre": assign_pre, "survivor_assign": survivor_assign, "realloc_ms": realloc_ms}
 
 if __name__ == "__main__":
     print("=" * 55)
