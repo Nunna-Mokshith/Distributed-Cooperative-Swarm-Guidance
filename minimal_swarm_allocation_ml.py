@@ -132,7 +132,7 @@ def train_minimal_swarm(epochs: int = 120, overkill_weight: float = 30.0, priori
     adj = torch.ones(num_agents, num_agents)
 
     policy = SwarmPolicy(in_dim=5, hidden_dim=32, num_targets=num_targets)
-    optimizer = optim.Adam(policy.parameters(), lr=0.03)
+    optimizer = optim.Adam(policy.parameters(), lr=0.015)
 
     print("=================================================================")
     print("                SWARM TARGET ALLOCATION USING GAT                ")
@@ -143,39 +143,72 @@ def train_minimal_swarm(epochs: int = 120, overkill_weight: float = 30.0, priori
         dist = policy(features, adj)
         init_actions = dist.probs.argmax(dim=-1)
         init_r = compute_reward(init_actions, target_priorities, distances, overkill_weight)
+        init_covered = len(set(init_actions.tolist()))
+        init_status = (
+            "100% Target Coverage"
+            if init_covered == num_targets
+            else f"Collapsed / Incomplete ({init_covered}/{num_targets} targets covered)"
+        )
         print(f"Target Assignments : {['T' + str(a.item()) for a in init_actions]}")
         print(f"Target Probabilities:\n{dist.probs.round(decimals=2)}")
-        print(f"Team Reward        : {init_r:.2f} (Failure: Collapsed / Redundant assignments)\n")
+        print(f"Team Reward        : {init_r:.2f} ({init_status})\n")
 
-    # Policy Gradient training with moving baseline
-    baseline = 0.0
+    # Batched Policy Gradient (REINFORCE with normalized advantages + entropy regularization)
+    batch_size = 16
+    entropy_coeff = 0.05
     for epoch in range(1, epochs + 1):
         dist = policy(features, adj)
-        actions = dist.sample()
-        log_prob = dist.log_prob(actions).sum()
+        log_probs = []
+        rewards = []
+        last_actions = None
+        for _ in range(batch_size):
+            actions = dist.sample()
+            log_probs.append(dist.log_prob(actions).sum())
+            rewards.append(compute_reward(actions, target_priorities, distances, overkill_weight))
+            last_actions = actions
 
-        reward = compute_reward(actions, target_priorities, distances, overkill_weight)
-        baseline = 0.9 * baseline + 0.1 * reward
-        advantage = reward - baseline
+        rewards_t = torch.tensor(rewards, dtype=torch.float32)
+        advantages = (rewards_t - rewards_t.mean()) / (rewards_t.std() + 1e-8)
+        log_probs_t = torch.stack(log_probs)
+        entropy = dist.entropy().mean()
 
-        loss = -log_prob * advantage
+        loss = -(log_probs_t * advantages).mean() - entropy_coeff * entropy
 
         optimizer.zero_grad()
         loss.backward()
+        nn.utils.clip_grad_norm_(policy.parameters(), max_norm=1.0)
         optimizer.step()
 
         if epoch in [20, 60, 100, epochs]:
-            print(f"Epoch {epoch:3d} | Policy Loss: {loss.item():6.2f} | Sampled: {['T' + str(a.item()) for a in actions]} | Reward: {reward:5.1f}")
+            print(
+                f"Epoch {epoch:3d} | Policy Loss: {loss.item():6.2f} | "
+                f"Sampled: {['T' + str(a.item()) for a in last_actions]} | "
+                f"Mean Reward: {rewards_t.mean().item():5.1f}"
+            )
 
     print("\n--- [2. AFTER TRAINING: Learned Decentralized Cooperative Policy] ---")
     with torch.no_grad():
         final_dist = policy(features, adj)
         final_actions = final_dist.probs.argmax(dim=-1)
         final_r = compute_reward(final_actions, target_priorities, distances, overkill_weight)
-        print(f"Final Assignments  : {['T' + str(a.item()) for a in final_actions]}")
+        final_list = final_actions.tolist()
+        covered = sorted(set(final_list))
+        if len(covered) == num_targets:
+            status_msg = f"Success: 100% Target Coverage ({len(covered)}/{num_targets} targets covered)"
+        else:
+            status_msg = f"Partial/Incomplete: {len(covered)}/{num_targets} targets covered"
+
+        by_target = {
+            t: [f"M{m}" for m, a in enumerate(final_list) if a == t]
+            for t in range(num_targets)
+        }
+        summary_parts = [
+            f"{', '.join(ms) if ms else 'None'} -> T{t}" for t, ms in by_target.items()
+        ]
+        print(f"Final Assignments  : {['T' + str(a) for a in final_list]}")
         print(f"Target Probabilities:\n{final_dist.probs.round(decimals=2)}")
-        print(f"Team Reward        : {final_r:.2f} (Success: 100% Target Coverage & Zero Redundancy!)")
-        print("\nConclusion: Missiles M0 & M3 strike Target 0 (Radar), M1 strikes T1, M2 strikes T2.")
+        print(f"Team Reward        : {final_r:.2f} ({status_msg})")
+        print(f"\nConclusion: {' | '.join(summary_parts)}.")
         print("=================================================================")
 
     # Generate Side-by-Side Visualization
@@ -183,18 +216,31 @@ def train_minimal_swarm(epochs: int = 120, overkill_weight: float = 30.0, priori
 
 def visualize_allocations(init_actions, final_actions):
     import os
+    import matplotlib
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     missile_coords = [(1.0, 3.5), (1.0, 2.5), (1.0, 1.5), (1.0, 0.5)]
     target_coords = [(8.0, 3.5), (8.0, 2.0), (8.0, 0.5)]
     target_names = ["Target 0 (Radar)", "Target 1 (Command)", "Target 2 (Fuel Depot)"]
+    num_targets = len(target_coords)
+
+    def make_badge(acts):
+        covered = set(acts.tolist())
+        missing = [f"T{t}" for t in range(num_targets) if t not in covered]
+        if not missing:
+            return "#22c55e", f"SUCCESS: {len(covered)}/{num_targets} Targets Covered"
+        return "#ef4444", f"FAIL: {', '.join(missing)} Untouched"
+
+    init_col, init_badge = make_badge(init_actions)
+    final_col, final_badge = make_badge(final_actions)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6), dpi=120)
     fig.patch.set_facecolor("#0b1120")
 
     for ax, acts, title, color_theme, badge in [
-        (ax1, init_actions, "BEFORE TRAINING: Greedy Collapse (Overkill)", "#ef4444", "FAIL: Targets 1 & 2 Untouched"),
-        (ax2, final_actions, "AFTER TRAINING: Cooperative Bifurcation", "#22c55e", "SUCCESS: 100% Target Coverage")
+        (ax1, init_actions, "BEFORE TRAINING: Initial Policy", init_col, init_badge),
+        (ax2, final_actions, "AFTER TRAINING: Learned GAT Policy", final_col, final_badge),
     ]:
         ax.set_facecolor("#0f172a")
         ax.set_xlim(-0.5, 9.5)
@@ -225,8 +271,9 @@ def visualize_allocations(init_actions, final_actions):
                 ha="center", bbox=dict(boxstyle="round,pad=0.4", facecolor="#1e293b", edgecolor=color_theme))
 
     plt.tight_layout()
-    os.makedirs("figures", exist_ok=True)
-    out_path = os.path.join("figures", "minimal_allocation_visual.png")
+    fig_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figures")
+    os.makedirs(fig_dir, exist_ok=True)
+    out_path = os.path.join(fig_dir, "minimal_allocation_visual.png")
     plt.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close()
     print(f"\n[Visualization Saved] -> {out_path}")

@@ -95,13 +95,13 @@ python step05_visualizer_and_benchmarks.py
 ```
 
 The output figure is saved to:
-`figures/fig4_telemetry_dashboard.png` (and `swarm_engagement_telemetry.png`)
+`swarm_engagement_telemetry.png` (in the repository root, alongside the script)
 
-### Key Results:
-- **Simultaneous Impact Synchronization:** All 4 missiles intercept their respective targets within **$1.25\text{ seconds}$** of each other across an engagement distance of $10\text{ km}$.
-- **Collision Safety:** Minimum inter-agent separation remained at **$295.36\text{ m}$**, never breaching the $200\text{ m}$ safety boundary.
-- **Mesh Integrity:** The Fiedler eigenvalue remained strictly positive ($\lambda_2 \approx 3.86$) until the intentional terminal dive phase.
-- **Fin Actuation Feasibility:** Peak lateral acceleration remained under **$3.5G$**, well below the physical airframe limit of $25G$.
+### Key Results (measured):
+- **Simultaneous Impact Synchronization:** All 4 missiles intercept within **$1.25\text{ s}$** for the `[0, 1, 2, 0]` baseline in `step02` (`20.30s`–`21.55s`), and **$1.50\text{ s}$** for the trained policy `[1, 0, 2, 1]` in `run_full_demonstration.py` (`20.55s`–`22.05s`).
+- **Collision Safety:** Minimum inter-agent separation is **$295.37\text{ m}$** for the `[0, 1, 2, 0]` baseline (above the $200\text{ m}$ safety threshold), and **$87.99\text{ m}$–$94.63\text{ m}$** when two missiles converge on the same target under `[1, 0, 2, 1]`.
+- **Mesh Integrity:** The Fiedler eigenvalue remained strictly positive ($\lambda_2 \approx 3.86$ mean, $4.00$ initial) until the terminal dive phase.
+- **Fin Actuation Feasibility:** Peak lateral acceleration in `step05` was **$11.39G$** (baseline single-engagement `step01`: **$3.1G$**), well below the physical airframe limit of $25G$.
 
 ---
 

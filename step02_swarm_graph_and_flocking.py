@@ -11,7 +11,7 @@ Core Concept:
 """
 
 from dataclasses import dataclass
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict, Any, Optional
 import math
 import numpy as np
 import numpy.typing as npt
@@ -21,7 +21,6 @@ from step01_kinematics_and_guidance import (
     MissileState,
     TargetState,
     G_ACCEL,
-    wrap_to_pi,
     step_kinematics,
     calculate_los_geometry,
     proportional_navigation_law,
@@ -130,6 +129,7 @@ def compute_flocking_acceleration(
     w_separation: float = 2.5,
     w_cohesion: float = 0.5,
     w_alignment: float = 1.0,
+    active_mask: Optional[List[bool]] = None,
 ) -> float:
     """
     Computes the decentralized Reynolds Flocking acceleration for an agent.
@@ -144,10 +144,15 @@ def compute_flocking_acceleration(
     2. Cohesion: Steer toward the center of mass of 1-hop network neighbors.
     3. Alignment: Steer to match velocity heading with 1-hop network neighbors.
     """
+    if active_mask is not None and not active_mask[agent_idx]:
+        return 0.0
+
     ego = missiles[agent_idx]
     neighbors = [
         (idx, m) for idx, m in enumerate(missiles)
-        if idx != agent_idx and math.hypot(m.x - ego.x, m.y - ego.y) <= comm_range_m
+        if idx != agent_idx
+        and (active_mask is None or active_mask[idx])
+        and math.hypot(m.x - ego.x, m.y - ego.y) <= comm_range_m
     ]
 
     if not neighbors:
@@ -229,20 +234,7 @@ def simulate_cooperative_swarm_salvo(
     prev_ranges: List[float] = [float("inf")] * num_missiles
 
     while time_elapsed < max_time_s and any(active_missiles):
-        # 1. Update targets (constant velocity motion)
-        current_targets = [
-            TargetState(
-                target_id=t.target_id,
-                x=t.x + t.vx * dt,
-                y=t.y + t.vy * dt,
-                vx=t.vx,
-                vy=t.vy,
-                priority=t.priority,
-            )
-            for t in current_targets
-        ]
-
-        # 2. Check swarm graph topology & connectivity
+        # 1. Check swarm graph topology & connectivity at current synchronized timestamp
         living_missiles = [m for idx, m in enumerate(current_missiles) if active_missiles[idx]]
         if len(living_missiles) >= 2:
             _, _, metrics = compute_swarm_graph_laplacian(living_missiles, comm_range_m)
@@ -252,17 +244,18 @@ def simulate_cooperative_swarm_salvo(
         else:
             fiedler_history.append(0.0)
 
-        # 3. Compute hybrid guidance commands for each active missile
+        # 2. Snapshot active mask for flocking and compute LOS/intercept before stepping both
+        snapshot_active = list(active_missiles)
         new_states: List[MissileState] = []
         for i in range(num_missiles):
-            if not active_missiles[i]:
+            if not snapshot_active[i]:
                 new_states.append(current_missiles[i])
                 continue
 
             ego = current_missiles[i]
             assigned_target = current_targets[target_assignments[i]]
 
-            # A. Compute target intercept guidance (Classical PN)
+            # A. Compute target intercept guidance at synchronized time t
             range_m, v_c, los_rate = calculate_los_geometry(ego, assigned_target)
 
             if range_m <= lethal_radius_m or (v_c <= 0.0 and range_m < prev_ranges[i] and range_m <= lethal_radius_m * 1.5):
@@ -284,12 +277,13 @@ def simulate_cooperative_swarm_salvo(
                 max_lateral_accel=ego.max_lateral_accel,
             )
 
-            # B. Compute decentralized flocking acceleration
+            # B. Compute decentralized flocking acceleration over active missiles only
             a_flock = compute_flocking_acceleration(
                 agent_idx=i,
                 missiles=current_missiles,
                 comm_range_m=comm_range_m,
                 safe_separation_m=safe_separation_m,
+                active_mask=snapshot_active,
             )
 
             # Weighting: As range closes (< 3km), guidance dominates and flocking diminishes
@@ -303,6 +297,18 @@ def simulate_cooperative_swarm_salvo(
             updated_state = step_kinematics(ego, a_total, dt)
             new_states.append(updated_state)
 
+        # 3. Advance targets and missiles together to t + dt
+        current_targets = [
+            TargetState(
+                target_id=t.target_id,
+                x=t.x + t.vx * dt,
+                y=t.y + t.vy * dt,
+                vx=t.vx,
+                vy=t.vy,
+                priority=t.priority,
+            )
+            for t in current_targets
+        ]
         current_missiles = new_states
         time_elapsed += dt
 

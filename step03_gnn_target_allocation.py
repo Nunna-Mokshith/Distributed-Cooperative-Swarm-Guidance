@@ -11,8 +11,7 @@ Core Concept:
 - Real-time dynamic target re-allocation during agent attrition
 """
 
-from dataclasses import dataclass
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Any
 import math
 import logging
 import torch
@@ -28,18 +27,22 @@ logger = logging.getLogger("GATAllocationEngine")
 
 class SwarmGraphAttentionLayer(nn.Module):
     """
-    Decentralized Graph Attention (GAT) layer.
-    Allows each missile to attend to communication neighbors within comm radius R_comm.
+    Decentralized Graph Attention (GAT) layer with distinct self vs. neighbor
+    projections to prevent GNN over-smoothing on dense/complete communication graphs.
     """
     def __init__(self, in_features: int, out_features: int, dropout: float = 0.0, alpha: float = 0.2):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
 
+        self.W_self = nn.Linear(in_features, out_features)
         self.W = nn.Linear(in_features, out_features, bias=False)
         self.a = nn.Parameter(torch.empty(size=(2 * out_features, 1)))
+        self.out_proj = nn.Linear(2 * out_features, out_features)
+        nn.init.xavier_uniform_(self.W_self.weight.data, gain=1.414)
         nn.init.xavier_uniform_(self.W.weight.data, gain=1.414)
         nn.init.xavier_uniform_(self.a.data, gain=1.414)
+        nn.init.xavier_uniform_(self.out_proj.weight.data, gain=1.414)
 
         self.leaky_relu = nn.LeakyReLU(alpha)
         self.dropout = nn.Dropout(dropout)
@@ -52,7 +55,8 @@ class SwarmGraphAttentionLayer(nn.Module):
         Returns:
             h_prime: Updated node embeddings of shape (N, out_features)
         """
-        # Linear projection: (N, out_features)
+        # Separate self-identity and neighbor projections to avoid over-smoothing
+        h_self = self.W_self(h)
         Wh = self.W(h)
         N = Wh.size(0)
 
@@ -77,9 +81,9 @@ class SwarmGraphAttentionLayer(nn.Module):
         attention = F.softmax(attention, dim=1)
         attention = self.dropout(attention)
 
-        # Aggregate neighbor representations: (N, out_features)
-        h_prime = torch.matmul(attention, Wh)
-        return F.elu(h_prime)
+        # Aggregate neighbor representations and fuse with preserved self-identity
+        h_neigh = torch.matmul(attention, Wh)
+        return F.elu(self.out_proj(torch.cat([h_self, h_neigh], dim=-1)))
 
 
 class SwarmTargetAllocationPolicy(nn.Module):
@@ -143,15 +147,16 @@ class SwarmTargetAllocationPolicy(nn.Module):
         """
         Normalizes physical states into scale-invariant neural feature tensors.
         """
-        n_agents = len(missiles)
-        n_targets = len(targets)
-
         # 1. Agent features: shape (N, 4)
+        # Use swarm-centroid-relative positions so closely spaced missiles retain distinct features
+        mean_x = sum(m.x for m in missiles) / len(missiles)
+        mean_y = sum(m.y for m in missiles) / len(missiles)
+        spacing_scale = 300.0
         agent_feats = []
         for m in missiles:
             agent_feats.append([
-                m.x / ref_distance,
-                m.y / ref_distance,
+                (m.x - mean_x) / spacing_scale,
+                (m.y - mean_y) / spacing_scale,
                 m.vx / ref_speed,
                 m.vy / ref_speed,
             ])
@@ -187,6 +192,8 @@ class SwarmTargetAllocationPolicy(nn.Module):
         """
         N = agent_features.size(0)
         M = target_features.size(1)
+        if M > self.max_targets:
+            raise ValueError(f"Number of targets ({M}) exceeds configured max_targets ({self.max_targets}).")
 
         # 1. Encode local agent features
         h_local = self.agent_encoder(agent_features)  # (N, hidden_dim)

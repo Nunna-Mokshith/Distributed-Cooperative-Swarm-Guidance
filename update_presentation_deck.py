@@ -8,14 +8,13 @@ Output: Missile_Target_Assignment_Updated.pptx
 """
 
 import os
-import shutil
 import pptx
 from pptx.util import Inches, Pt
 from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN
 
-source_path = r"C:\Users\moksh\AppData\Local\Packages\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\LocalState\sessions\FBE8DC3D8D980DC1067279D6E6AAA1190BD546DE\transfers\2026-42\Missile_Target_Assignment_Rechecked.pptx"
-output_path = r"c:\Users\moksh\agentic_systems_workspace\01_applied_ml\distributed_swarm_guidance\Missile_Target_Assignment_Updated.pptx"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+source_path = os.path.join(BASE_DIR, "Distributed_Swarm_Guidance_Presentation.pptx")
+output_path = os.path.join(BASE_DIR, "Missile_Target_Assignment_Updated.pptx")
 
 prs = pptx.Presentation(source_path)
 
@@ -53,7 +52,7 @@ fill.fore_color.rgb = RGBColor(11, 17, 32)
 
 add_header(slide_code, "05B / PYTORCH CORE: GAT LAYER & POLICY GRADIENTS", "MACHINE LEARNING  /  CODE IMPLEMENTATION")
 
-code_img_path = r"c:\Users\moksh\agentic_systems_workspace\01_applied_ml\distributed_swarm_guidance\figures\code_gat_architecture.png"
+code_img_path = os.path.join(BASE_DIR, "figures", "code_gat_architecture.png")
 if os.path.exists(code_img_path):
     slide_code.shapes.add_picture(code_img_path, Inches(0.8), Inches(1.6), Inches(7.8), Inches(5.2))
 
@@ -98,11 +97,11 @@ fill.fore_color.rgb = RGBColor(11, 17, 32)
 
 add_header(slide_results, "08B / QUANTITATIVE RESULTS: TERMINAL READINGS & PROBABILITIES", "MACHINE LEARNING  /  EXPERIMENTAL VALIDATION")
 
-term_img_path = r"c:\Users\moksh\agentic_systems_workspace\01_applied_ml\distributed_swarm_guidance\figures\terminal_training_output.png"
+term_img_path = os.path.join(BASE_DIR, "figures", "terminal_training_output.png")
 if os.path.exists(term_img_path):
     slide_results.shapes.add_picture(term_img_path, Inches(0.8), Inches(1.6), Inches(7.5), Inches(5.2))
 
-alloc_img_path = r"c:\Users\moksh\agentic_systems_workspace\01_applied_ml\distributed_swarm_guidance\figures\minimal_allocation_visual.png"
+alloc_img_path = os.path.join(BASE_DIR, "figures", "minimal_allocation_visual.png")
 if os.path.exists(alloc_img_path):
     slide_results.shapes.add_picture(alloc_img_path, Inches(8.5), Inches(1.6), Inches(4.3), Inches(5.2))
 
@@ -116,7 +115,7 @@ fill.fore_color.rgb = RGBColor(11, 17, 32)
 
 add_header(slide_demo, "09B / LIVE SYSTEM DEMONSTRATION: UNIFIED DYNAMIC RADAR", "SIMULATION & BENCHMARKING  /  LIVE DEMO")
 
-viz2_path = r"c:\Users\moksh\agentic_systems_workspace\01_applied_ml\distributed_swarm_guidance\figures\viz2_cooperative_ml.png"
+viz2_path = os.path.join(BASE_DIR, "figures", "viz2_cooperative_ml.png")
 if os.path.exists(viz2_path):
     slide_demo.shapes.add_picture(viz2_path, Inches(0.8), Inches(1.6), Inches(7.8), Inches(5.2))
 

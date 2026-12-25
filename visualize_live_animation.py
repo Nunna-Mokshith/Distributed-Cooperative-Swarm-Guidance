@@ -86,20 +86,7 @@ def precompute_salvo_trajectory(
     explosions: List[Dict[str, Any]] = []
 
     while t < max_time_s and any(active):
-        # 1. Update targets (constant velocity)
-        targets = [
-            TargetState(
-                target_id=tgt.target_id,
-                x=tgt.x + tgt.vx * dt,
-                y=tgt.y + tgt.vy * dt,
-                vx=tgt.vx,
-                vy=tgt.vy,
-                priority=tgt.priority,
-            )
-            for tgt in targets
-        ]
-
-        # 2. Graph topology
+        # 1. Graph topology at synchronized timestamp t
         living = [m for idx, m in enumerate(missiles) if active[idx]]
         if len(living) >= 2:
             adj, _, metrics = compute_swarm_graph_laplacian(living, comm_range_m)
@@ -122,10 +109,11 @@ def precompute_salvo_trajectory(
         }
         frames_data.append(snapshot)
 
-        # 3. Guidance and physics step
+        # 2. Guidance and physics step (active missiles only for flocking)
+        snapshot_active = list(active)
         new_missiles = []
         for i in range(n_missiles):
-            if not active[i]:
+            if not snapshot_active[i]:
                 new_missiles.append(missiles[i])
                 continue
 
@@ -156,16 +144,29 @@ def precompute_salvo_trajectory(
                 missiles=missiles,
                 comm_range_m=comm_range_m,
                 safe_separation_m=safe_separation_m,
+                active_mask=snapshot_active,
             )
             flock_weight = min(1.0, max(0.0, (range_m - 2000.0) / 4000.0))
             a_total = max(-ego.max_lateral_accel, min(ego.max_lateral_accel, a_pn + flock_weight * a_flock))
 
             new_missiles.append(step_kinematics(ego, a_total, dt))
 
+        # 3. Advance targets and missiles together to t + dt
+        targets = [
+            TargetState(
+                target_id=tgt.target_id,
+                x=tgt.x + tgt.vx * dt,
+                y=tgt.y + tgt.vy * dt,
+                vx=tgt.vx,
+                vy=tgt.vy,
+                priority=tgt.priority,
+            )
+            for tgt in targets
+        ]
         missiles = new_missiles
         t += dt
 
-    return {"frames": frames_data, "targets": targets}
+    return {"frames": frames_data, "targets": targets, "assignments": list(assignments)}
 
 
 def create_swarm_animation(
@@ -214,8 +215,8 @@ def create_swarm_animation(
     # Datalink mesh lines (6 possible pairs)
     mesh_lines = [ax.plot([], [], color="#38bdf8", linestyle="--", linewidth=1.2, alpha=0.4, zorder=2)[0] for _ in range(6)]
 
-    # Explosion markers
-    explosion_scatter = ax.scatter([], [], color="#f43f5e", marker="o", s=150, edgecolors="#ffffff", linewidths=1.5, zorder=6)
+    assignments = data.get("assignments", [0, 1, 2, 0])
+    alloc_str = ", ".join(f"M{i}->T{t}" for i, t in enumerate(assignments))
 
     # HUD text overlay
     hud_box = ax.text(
@@ -277,7 +278,7 @@ def create_swarm_animation(
             f"MESH: {conn_str}\n"
             f"SEPARATION: {min_d:4.0f}m{warn_str}\n"
             f"TARGETS: T0(SAM) | T1(Bunker) | T2(Launcher)\n"
-            f"ALLOCATION: [M0->T0, M1->T1, M2->T2, M3->T0]"
+            f"ALLOCATION: [{alloc_str}]"
         )
         hud_box.set_text(hud_content)
 

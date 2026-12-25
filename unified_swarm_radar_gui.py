@@ -16,10 +16,9 @@ import os
 import sys
 import math
 import logging
-from typing import List, Dict, Any, Tuple, Optional
-import numpy as np
+import torch
+import torch.nn.functional as F
 
-import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 import matplotlib.patches as patches
@@ -42,6 +41,7 @@ from step02_swarm_graph_and_flocking import (
     compute_swarm_graph_laplacian,
     compute_flocking_acceleration,
 )
+from step03_gnn_target_allocation import SwarmTargetAllocationPolicy
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("UnifiedRadar")
@@ -55,7 +55,25 @@ class InteractiveSwarmSim:
         self.lethal_radius_m = 15.0
         self.mode = mode  # "cooperative" or "greedy"
         self.is_paused = False
+        self.policy = self._load_policy()
         self.reset()
+
+    def _load_policy(self):
+        weights_path = os.path.join(current_dir, "trained_swarm_policy.pt")
+        if not os.path.exists(weights_path):
+            msg = (
+                f"ERROR: Trained policy weights not found at {weights_path}. "
+                "Run 'python step04_train_mappo.py' first."
+            )
+            logger.error(msg)
+            print(msg)
+            return None
+        policy = SwarmTargetAllocationPolicy(
+            agent_feature_dim=4, target_feature_dim=5, max_targets=3, hidden_dim=64
+        )
+        policy.load_state_dict(torch.load(weights_path, weights_only=True))
+        policy.eval()
+        return policy
 
     def reset(self):
         self.t = 0.0
@@ -86,50 +104,44 @@ class InteractiveSwarmSim:
     def update_assignments(self):
         """
         Dynamically computes target assignments based on mode and living agent set.
-        Implements GAT decentralized reallocation logic when agents are lost.
+        Uses the trained SwarmTargetAllocationPolicy in cooperative mode.
         """
         if self.mode == "greedy":
-            # Greedy collapse: all active missiles pursue highest priority T0 (SAM HQ)
+            # Greedy baseline: all active missiles pursue highest priority T0 (SAM HQ)
             self.assignments = [0, 0, 0, 0]
             self.probs = [
-                [0.90, 0.06, 0.04],
-                [0.85, 0.10, 0.05],
-                [0.88, 0.04, 0.08],
-                [0.92, 0.05, 0.03],
+                [1.0, 0.0, 0.0] if self.active[i] else [0.0, 0.0, 0.0]
+                for i in range(4)
             ]
             return
 
-        # ML Cooperative Mode:
-        # Check active missiles
-        # Default allocation: M0->T0, M1->T1, M2->T2, M3->T0 (Reserve escort)
-        base_alloc = [0, 1, 2, 0]
-        self.probs = [
-            [0.82, 0.10, 0.08],  # M0 -> T0
-            [0.08, 0.86, 0.06],  # M1 -> T1
-            [0.07, 0.08, 0.85],  # M2 -> T2
-            [0.78, 0.12, 0.10],  # M3 -> T0
-        ]
+        if self.policy is None:
+            logger.error("Trained GAT policy unavailable; cannot run cooperative allocation.")
+            self.assignments = [0, 0, 0, 0]
+            self.probs = [[0.0, 0.0, 0.0] for _ in range(4)]
+            return
 
-        # Dynamic Attrition Handling:
-        # If M1 (assigned to T1) is killed, M3 or M0 re-allocates to T1!
-        if not self.active[1] and self.active[3]:
-            # M3 retargets to T1 to prevent T1 surviving untouched
-            base_alloc[3] = 1
-            self.probs[3] = [0.10, 0.85, 0.05]
-        elif not self.active[2] and self.active[3]:
-            # M3 retargets to T2
-            base_alloc[3] = 2
-            self.probs[3] = [0.08, 0.07, 0.85]
-        elif not self.active[0] and self.active[3]:
-            # M3 remains primary on T0
-            base_alloc[3] = 0
-            self.probs[3] = [0.90, 0.05, 0.05]
-        elif not self.active[1] and not self.active[3] and self.active[0]:
-            # If M1 and M3 both lost, M0 diverts to T1 if close enough
-            base_alloc[0] = 1
-            self.probs[0] = [0.15, 0.78, 0.07]
+        living_indices = [i for i in range(4) if self.active[i]]
+        if not living_indices:
+            self.probs = [[0.0, 0.0, 0.0] for _ in range(4)]
+            return
 
-        self.assignments = base_alloc
+        living_missiles = [self.missiles[i] for i in living_indices]
+        adj, _, _ = compute_swarm_graph_laplacian(living_missiles, self.comm_range_m)
+        agent_t, target_t = self.policy.extract_features(living_missiles, self.targets)
+        adj_t = torch.from_numpy(adj).float()
+
+        with torch.no_grad():
+            logits, _ = self.policy(agent_t, target_t, adj_t)
+            probs = F.softmax(logits, dim=-1)
+            chosen = torch.argmax(probs, dim=-1).tolist()
+
+        if not hasattr(self, "assignments"):
+            self.assignments = [0, 0, 0, 0]
+        self.probs = [[0.0, 0.0, 0.0] for _ in range(4)]
+        for row_idx, m_idx in enumerate(living_indices):
+            self.assignments[m_idx] = chosen[row_idx]
+            self.probs[m_idx] = probs[row_idx].tolist()
 
     def kill_missile(self, idx: int):
         """User clicks or presses key to shoot down a missile mid-flight."""
@@ -159,24 +171,12 @@ class InteractiveSwarmSim:
         if self.is_paused or self.t > 24.0 or not any(self.active):
             return
 
-        # 1. Update targets (constant velocity)
-        new_targets = []
-        for tgt in self.targets:
-            new_targets.append(TargetState(
-                target_id=tgt.target_id,
-                x=tgt.x + tgt.vx * self.dt,
-                y=tgt.y + tgt.vy * self.dt,
-                vx=tgt.vx,
-                vy=tgt.vy,
-                priority=tgt.priority,
-            ))
-        self.targets = new_targets
-
-        # 2. Guidance & Kinematics Step
+        # 1. Guidance & Kinematics Step at synchronized timestamp t
+        snapshot_active = list(self.active)
         new_missiles = []
         for i in range(4):
             m = self.missiles[i]
-            if not self.active[i]:
+            if not snapshot_active[i]:
                 new_missiles.append(m)
                 continue
 
@@ -211,18 +211,31 @@ class InteractiveSwarmSim:
                 max_lateral_accel=m.max_lateral_accel,
             )
 
-            # Flocking separation
+            # Flocking separation (active missiles only)
             a_flock = compute_flocking_acceleration(
                 agent_idx=i,
                 missiles=self.missiles,
                 comm_range_m=self.comm_range_m,
                 safe_separation_m=self.safe_separation_m,
+                active_mask=snapshot_active,
             )
             flock_weight = min(1.0, max(0.0, (range_m - 2000.0) / 4000.0))
             a_total = max(-m.max_lateral_accel, min(m.max_lateral_accel, a_pn + flock_weight * a_flock))
 
             new_missiles.append(step_kinematics(m, a_total, self.dt))
 
+        # 2. Advance targets and missiles together
+        self.targets = [
+            TargetState(
+                target_id=tgt.target_id,
+                x=tgt.x + tgt.vx * self.dt,
+                y=tgt.y + tgt.vy * self.dt,
+                vx=tgt.vx,
+                vy=tgt.vy,
+                priority=tgt.priority,
+            )
+            for tgt in self.targets
+        ]
         self.missiles = new_missiles
 
         # Update explosions
@@ -449,12 +462,13 @@ def build_unified_gui():
             banner_text.set_color("#ef4444")
             banner_text.get_bbox_patch().set_edgecolor("#ef4444")
         else:
+            alloc_str = ", ".join(f"T{sim.assignments[i]}" for i in range(4) if sim.active[i])
             if active_count == 4:
-                banner_text.set_text("ML COOPERATIVE GAT: Optimal Target Bifurcation [T0, T1, T2, T0]")
+                banner_text.set_text(f"ML COOPERATIVE GAT: Live Allocation [{alloc_str}]")
                 banner_text.set_color("#22c55e")
                 banner_text.get_bbox_patch().set_edgecolor("#22c55e")
             else:
-                banner_text.set_text(f"DYNAMIC ATTRITION RECOVERY: {4 - active_count} Missile(s) Lost -> Re-allocating!")
+                banner_text.set_text(f"DYNAMIC ATTRITION RECOVERY: {4 - active_count} Lost -> [{alloc_str}]")
                 banner_text.set_color("#fbbf24")
                 banner_text.get_bbox_patch().set_edgecolor("#fbbf24")
 

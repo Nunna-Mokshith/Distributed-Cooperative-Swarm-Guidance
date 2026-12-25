@@ -8,7 +8,6 @@ Target: Implement the fundamental physical equations of motion and classical GNC
 
 OPERATING RULES:
 - Do NOT alter typed function signatures.
-- Implement all methods marked with `raise NotImplementedError`.
 - Ensure numerical stability (avoid division by zero when R -> 0).
 - Run the self-audit assertions at the bottom to verify intercept dynamics.
 """

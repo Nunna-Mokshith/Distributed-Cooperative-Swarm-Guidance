@@ -3,7 +3,7 @@
 
 **Author:** Nunna Mokshith | B.Tech Robotics & AI  
 **Project Domain:** Multi-Agent Reinforcement Learning, Spectral Graph Theory, Non-Holonomic Robotics & Guidance, Navigation & Control (GNC)  
-**Workspace Location:** `C:\Users\moksh\agentic_systems_workspace\01_applied_ml\distributed_swarm_guidance\`
+**Workspace Location:** `./` (repository root)
 
 ---
 

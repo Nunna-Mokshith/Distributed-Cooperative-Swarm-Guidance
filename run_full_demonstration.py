@@ -18,10 +18,9 @@ import os
 import math
 import time
 import logging
-from typing import Tuple, List, Dict, Any
+from typing import Tuple, List
 import torch
 import torch.nn.functional as F
-import numpy as np
 
 # Ensure local imports resolve cleanly
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -120,7 +119,7 @@ def demonstrate_stage_2_graph_topology() -> Tuple[List[MissileState], List[Targe
 def demonstrate_stage_3_neural_inference(
     swarm: List[MissileState],
     targets: List[TargetState],
-) -> SwarmTargetAllocationPolicy:
+) -> Tuple[SwarmTargetAllocationPolicy, List[int]]:
     print_banner("Stage 3: Graph Attention Network (GAT) Neural Inference")
     print("Instantiating GNN Policy and passing raw kinematic tensors...")
 
@@ -135,6 +134,7 @@ def demonstrate_stage_3_neural_inference(
     weights_path = os.path.join(current_dir, "trained_swarm_policy.pt")
     if os.path.exists(weights_path):
         policy.load_state_dict(torch.load(weights_path, weights_only=True))
+        policy.eval()
         print(f"Loaded trained policy weights from: {weights_path}")
     else:
         print("Using initialized policy network...")
@@ -154,15 +154,17 @@ def demonstrate_stage_3_neural_inference(
     with torch.no_grad():
         logits, value = policy(agent_t, target_t, adj_t)
         probs = F.softmax(logits, dim=-1)
+        predicted_assignments = torch.argmax(probs, dim=-1).tolist()
     inference_time_ms = (time.perf_counter() - t_start) * 1000.0
 
     print(f"\n[GNN Forward Pass Latency]: {inference_time_ms:.3f} ms (< 2 ms deadline)")
+    print(f"[Predicted Assignments]:    {predicted_assignments}")
     print("\n[Target Selection Probability Matrix P(Target_k | Missile_i)]")
     for i in range(len(swarm)):
         p_row = [f"T{k}: {probs[i, k].item() * 100:5.1f}%" for k in range(len(targets))]
         print(f"  Missile M{i} -> { ' | '.join(p_row) }")
 
-    return policy
+    return policy, predicted_assignments
 
 
 def demonstrate_stage_4_attrition(
@@ -192,12 +194,11 @@ def demonstrate_stage_4_attrition(
 def demonstrate_stage_5_full_salvo_simulation(
     swarm: List[MissileState],
     targets: List[TargetState],
+    assignments: List[int],
 ) -> None:
     print_banner("Stage 5: Full 4-Missile Cooperative Combat Salvo Simulation")
-    print("Simulating simultaneous flight across 10 km downrange with dynamic bifurcation...")
+    print(f"Simulating simultaneous flight across 10 km downrange with policy assignments {assignments}...")
 
-    # Coordinated multi-target allocation: M0->T0, M1->T1, M2->T2, M3->T0 (two missiles on high-value SAM)
-    assignments = [0, 1, 2, 0]
     sim_results = simulate_cooperative_swarm_salvo(
         initial_swarm=swarm,
         targets=targets,
@@ -208,10 +209,13 @@ def demonstrate_stage_5_full_salvo_simulation(
     )
 
     print("\n[Combat Salvo Results Table]")
+    print(f"  - Policy Assignments Used:      {assignments}")
     print(f"  - All Targets Intercepted:      {sim_results['all_intercepted']}")
-    print(f"  - Intercept Timestamps:         {[f'{t:.2f}s' for t in sim_results['intercept_times']]}")
-    time_window = max(sim_results['intercept_times']) - min(sim_results['intercept_times'])
-    print(f"  - Intercept Synchronization:    {time_window:.2f} seconds window (Simultaneous Strike)")
+    print(f"  - Intercept Timestamps:         {[f'{t:.2f}s' if t is not None else 'Miss' for t in sim_results['intercept_times']]}")
+    valid_times = [t for t in sim_results['intercept_times'] if t is not None]
+    if valid_times:
+        time_window = max(valid_times) - min(valid_times)
+        print(f"  - Intercept Synchronization:    {time_window:.2f} seconds window")
     print(f"  - Minimum Inter-Agent Spacing:  {sim_results['min_separation_m']:.2f} meters (Safety limit: 200m)")
     print(f"  - Mean Fiedler Connectivity:    {sim_results['mean_fiedler_connectivity']:.3f} (> 0 connected)")
     print(f"  - Total Engagement Duration:    {sim_results['total_sim_time_s']:.2f} seconds")
@@ -220,6 +224,7 @@ def demonstrate_stage_5_full_salvo_simulation(
 def demonstrate_stage_6_generate_plot(
     swarm: List[MissileState],
     targets: List[TargetState],
+    assignments: List[int],
 ) -> str:
     print_banner("Stage 6: Generating High-Resolution Telemetry Dashboard")
     output_png = os.path.join(current_dir, "swarm_engagement_telemetry.png")
@@ -234,7 +239,7 @@ def demonstrate_stage_6_generate_plot(
     coord = run_logged_salvo_simulation(
         initial_swarm=swarm,
         initial_targets=targets,
-        assignments=[0, 1, 2, 0],
+        assignments=assignments,
         enable_flocking=True,
     )
 
@@ -249,9 +254,9 @@ if __name__ == "__main__":
 
     demonstrate_stage_1_kinematics()
     swarm_state, target_state = demonstrate_stage_2_graph_topology()
-    policy_model = demonstrate_stage_3_neural_inference(swarm_state, target_state)
+    policy_model, policy_assignments = demonstrate_stage_3_neural_inference(swarm_state, target_state)
     demonstrate_stage_4_attrition(policy_model, swarm_state, target_state)
-    demonstrate_stage_5_full_salvo_simulation(swarm_state, target_state)
-    demonstrate_stage_6_generate_plot(swarm_state, target_state)
+    demonstrate_stage_5_full_salvo_simulation(swarm_state, target_state, policy_assignments)
+    demonstrate_stage_6_generate_plot(swarm_state, target_state, policy_assignments)
 
     print_banner("ALL STAGES COMPLETED SUCCESSFULLY")
